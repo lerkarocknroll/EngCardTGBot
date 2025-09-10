@@ -10,7 +10,7 @@ DB_CONFIG = {
     'host': os.getenv('DB_HOST', 'localhost'),
     'database': os.getenv('DB_NAME', 'engcardtgbot'),
     'user': os.getenv('DB_USER', 'postgres'),
-    'password': os.getenv('DB_PASSWORD', 'Тут должен быть Ваш пароль'),
+    'password': os.getenv('DB_PASSWORD'),
     'port': os.getenv('DB_PORT', '5432')
 }
 
@@ -33,7 +33,7 @@ def get_db_connection():
 
 
 def init_database():
-    """Инициализация базы данных и создание таблицы"""
+    """Инициализация базы данных и создание таблиц"""
     conn = get_db_connection()
     if not conn:
         print("Не удалось подключиться к базе данных для инициализации")
@@ -43,7 +43,7 @@ def init_database():
     try:
         cur = conn.cursor()
 
-        # Создаем таблицы
+        # Создаем таблицу пользователей
         cur.execute('''
             CREATE TABLE IF NOT EXISTS users (
                 user_id BIGINT PRIMARY KEY,
@@ -54,16 +54,19 @@ def init_database():
             )
         ''')
 
+        # Создаем таблицу слов (общая для всех)
         cur.execute('''
             CREATE TABLE IF NOT EXISTS words (
                 word_id SERIAL PRIMARY KEY,
-                english TEXT UNIQUE,
-                russian TEXT,
+                english TEXT UNIQUE NOT NULL,
+                russian TEXT NOT NULL,
+                is_system BOOLEAN DEFAULT FALSE,
                 added_by BIGINT DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
 
+        # Создаем таблицу связи пользователей и слов
         cur.execute('''
             CREATE TABLE IF NOT EXISTS user_words (
                 user_word_id SERIAL PRIMARY KEY,
@@ -75,21 +78,24 @@ def init_database():
             )
         ''')
 
-        # Загружаем начальные слова из JSON файла
+        # Загружаем начальные слова из JSON файла только если их нет
         with open('words.json', 'r', encoding='utf-8') as f:
             initial_words = json.load(f)
 
-        # Удаляем старые начальные слова и добавляем новые
-        cur.execute("DELETE FROM words WHERE added_by = 0")
+        # Проверяем, есть ли уже системные слова
+        cur.execute("SELECT COUNT(*) FROM words WHERE is_system = TRUE")
+        system_words_count = cur.fetchone()[0]
 
-        for eng, rus in initial_words:
-            cur.execute(
-                "INSERT INTO words (english, russian, added_by) VALUES (%s, %s, 0) ON CONFLICT (english) DO NOTHING",
-                (eng, rus)
-            )
+        if system_words_count == 0:
+            for eng, rus in initial_words:
+                cur.execute(
+                    "INSERT INTO words (english, russian, is_system, added_by) VALUES (%s, %s, TRUE, 0) ON CONFLICT (english) DO NOTHING",
+                    (eng.lower(), rus.lower())
+                )
+            print(f"Добавлено {len(initial_words)} системных слов")
 
         conn.commit()
-        print("База данных создана успешно! Начальные слова загружены из words.json")
+        print("База данных инициализирована успешно!")
 
     except Exception as e:
         print(f"Ошибка при создании БД: {e}")
@@ -104,7 +110,7 @@ def add_user(user_id, username, first_name, last_name):
     """Добавить пользователя в базу данных"""
     conn = get_db_connection()
     if not conn:
-        return
+        return False
 
     cur = None
     try:
@@ -113,10 +119,22 @@ def add_user(user_id, username, first_name, last_name):
             "INSERT INTO users (user_id, username, first_name, last_name) VALUES (%s, %s, %s, %s) ON CONFLICT (user_id) DO NOTHING",
             (user_id, username, first_name, last_name)
         )
+
+        # Автоматически добавляем системные слова для нового пользователя
+        cur.execute('''
+            INSERT INTO user_words (user_id, word_id, is_active)
+            SELECT %s, w.word_id, TRUE
+            FROM words w
+            WHERE w.is_system = TRUE
+            ON CONFLICT (user_id, word_id) DO NOTHING
+        ''', (user_id,))
+
         conn.commit()
-        print(f"Добавлен пользователь: {user_id}")
+        return True
     except Exception as e:
         print(f"Ошибка при добавлении пользователя: {e}")
+        conn.rollback()
+        return False
     finally:
         if cur:
             cur.close()
@@ -135,8 +153,8 @@ def get_random_word(user_id):
         cur.execute('''
             SELECT w.word_id, w.english, w.russian 
             FROM words w
-            LEFT JOIN user_words uw ON w.word_id = uw.word_id AND uw.user_id = %s
-            WHERE (uw.is_active IS TRUE OR uw.user_id IS NULL)
+            JOIN user_words uw ON w.word_id = uw.word_id 
+            WHERE uw.user_id = %s AND uw.is_active = TRUE
             ORDER BY RANDOM() 
             LIMIT 1
         ''', (user_id,))
@@ -177,7 +195,7 @@ def get_wrong_options(word_id, limit=3):
 
 
 def add_new_word(english, russian, user_id):
-    """Добавить новое слово в базу данных"""
+    """Добавить новое слово в базу данных (только для этого пользователя)"""
     conn = get_db_connection()
     if not conn:
         return False
@@ -186,38 +204,32 @@ def add_new_word(english, russian, user_id):
     try:
         cur = conn.cursor()
 
-        # Пробуем добавить слово, если его нет
-        cur.execute(
-            "INSERT INTO words (english, russian, added_by) VALUES (%s, %s, %s) ON CONFLICT (english) DO NOTHING RETURNING word_id",
-            (english, russian, user_id)
-        )
+        # Проверяем, существует ли слово
+        cur.execute("SELECT word_id FROM words WHERE english = %s", (english.lower(),))
+        existing_word = cur.fetchone()
 
-        result = cur.fetchone()
-        if result:
-            word_id = result[0]
-            # Добавляем связь пользователя со словом
+        if existing_word:
+            word_id = existing_word[0]
+            # Слово существует, добавляем связь для пользователя
             cur.execute(
-                "INSERT INTO user_words (user_id, word_id) VALUES (%s, %s) ON CONFLICT (user_id, word_id) DO UPDATE SET is_active = TRUE",
+                "INSERT INTO user_words (user_id, word_id, is_active) VALUES (%s, %s, TRUE) ON CONFLICT (user_id, word_id) DO UPDATE SET is_active = TRUE",
                 (user_id, word_id)
             )
-            conn.commit()
-            print(f"Добавлено новое слово: '{english}' -> '{russian}' для пользователя {user_id}")
-            return True
         else:
-            # Слово уже существует, просто активируем его для пользователя
-            cur.execute("SELECT word_id FROM words WHERE english = %s", (english,))
-            existing_word = cur.fetchone()
-            if existing_word:
-                word_id = existing_word[0]
-                cur.execute(
-                    "INSERT INTO user_words (user_id, word_id) VALUES (%s, %s) ON CONFLICT (user_id, word_id) DO UPDATE SET is_active = TRUE",
-                    (user_id, word_id)
-                )
-                conn.commit()
-                print(f"Слово '{english}' уже существует, активировано для пользователя {user_id}")
-                return True
+            # Слово не существует, создаем новое
+            cur.execute(
+                "INSERT INTO words (english, russian, added_by) VALUES (%s, %s, %s) RETURNING word_id",
+                (english.lower(), russian.lower(), user_id)
+            )
+            word_id = cur.fetchone()[0]
+            # Добавляем связь для пользователя
+            cur.execute(
+                "INSERT INTO user_words (user_id, word_id, is_active) VALUES (%s, %s, TRUE)",
+                (user_id, word_id)
+            )
 
-        return False
+        conn.commit()
+        return True
 
     except Exception as e:
         print(f"Ошибка при добавлении слова '{english}': {e}")
@@ -263,26 +275,25 @@ def delete_user_word(user_id, word_id):
     try:
         cur = conn.cursor()
 
-        cur.execute(
-            "SELECT 1 FROM user_words WHERE user_id = %s AND word_id = %s",
-            (user_id, word_id)
-        )
+        # Проверяем, является ли слово системным
+        cur.execute("SELECT is_system FROM words WHERE word_id = %s", (word_id,))
+        is_system = cur.fetchone()[0]
 
-        if cur.fetchone():
+        if is_system:
+            # Для системных слов просто деактивируем
+            cur.execute(
+                "UPDATE user_words SET is_active = FALSE WHERE user_id = %s AND word_id = %s",
+                (user_id, word_id)
+            )
+        else:
+            # Для пользовательских слов удаляем связь
             cur.execute(
                 "DELETE FROM user_words WHERE user_id = %s AND word_id = %s",
                 (user_id, word_id)
             )
-        else:
-            cur.execute(
-                "INSERT INTO user_words (user_id, word_id, is_active) VALUES (%s, %s, FALSE)",
-                (user_id, word_id)
-            )
 
         conn.commit()
-        deleted = True
-        print(f"Слово ID {word_id} удалено/деактивировано для пользователя {user_id}")
-        return deleted
+        return True
 
     except Exception as e:
         print(f"Ошибка при удалении слова: {e}")
